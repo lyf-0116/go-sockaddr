@@ -102,6 +102,43 @@ func TestUnixSock_Equal(t *testing.T) {
 	}
 }
 
+func TestUnixSock_SchemePrefix(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		path  string
+	}{
+		{name: "unix scheme", input: "unix:///tmp/foo", path: "/tmp/foo"},
+		{name: "file scheme", input: "file:///tmp/foo", path: "/tmp/foo"},
+		{name: "absolute path", input: "/tmp/foo", path: "/tmp/foo"},
+		{name: "relative path", input: "./foo", path: "./foo"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			us := sockaddr.MustUnixSock(test.input)
+			if us.Path() != test.path {
+				t.Fatalf("expected path %q, received %q", test.path, us.Path())
+			}
+
+			network, arg := us.ListenStreamArgs()
+			if network != "unix" || arg != test.path {
+				t.Fatalf("expected listen args %q %q, received %q %q", "unix", test.path, network, arg)
+			}
+
+			// Equivalent spellings of the same path must share a single
+			// identity.
+			canonical := sockaddr.MustUnixSock(test.path)
+			if !us.Equal(canonical) {
+				t.Fatalf("expected %q to equal %q", test.input, test.path)
+			}
+			if cmp := us.CmpAddress(canonical); cmp != 0 {
+				t.Fatalf("expected %q to compare equal to %q, received %d", test.input, test.path, cmp)
+			}
+		})
+	}
+}
+
 func TestUnixSockAttrs(t *testing.T) {
 	const expectedNumAttrs = 1
 	usa := sockaddr.UnixSockAttrs()

@@ -4,7 +4,6 @@
 package sockaddr
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -56,20 +55,51 @@ func init() {
 	sockAddrInit()
 }
 
-// New creates a new SockAddr from the string.  The order in which New()
-// attempts to construct a SockAddr is: IPv4Addr, IPv6Addr, SockAddrUnix.
+// New creates a new SockAddr from the string.
 //
-// NOTE: New() relies on the heuristic wherein if the path begins with either a
-// '.'  or '/' character before creating a new UnixSock.  For UNIX sockets that
-// are absolute paths or are nested within a sub-directory, this works as
-// expected, however if the UNIX socket is contained in the current working
-// directory, this will fail unless the path begins with "./"
-// (e.g. "./my-local-socket").  Calls directly to NewUnixSock() do not suffer
-// this limitation.  Invalid IP addresses such as "256.0.0.0/-1" will run afoul
-// of this heuristic and be assumed to be a valid UNIX socket path (which they
-// are, but it is probably not what you want and you won't realize it until you
-// stat(2) the file system to discover it doesn't exist).
+// An explicit scheme decides the type up front: "tcp://host:port" is parsed
+// as an IP address and port, and "unix://path" (or "file://path") is parsed
+// as a UNIX socket.  Any other scheme is an error.
+//
+// Without a scheme, the order in which New() attempts to construct a SockAddr
+// is: IPv4Addr, IPv6Addr, UnixSock.  The first successful parse determines
+// the type.
+//
+// NOTE: Without a scheme, New() only falls back to a UnixSock when the string
+// begins with a '/' or "./" (e.g. "/tmp/my-socket" or "./my-local-socket").
+// Calls directly to NewUnixSock() do not suffer this limitation.  Invalid IP
+// addresses such as "256.0.0.0" match none of the above and return an error.
 func NewSockAddr(s string) (SockAddr, error) {
+	if scheme, rest, ok := strings.Cut(s, "://"); ok {
+		switch scheme {
+		case "tcp":
+			return newIPSockAddr(rest)
+		case "unix", "file":
+			return NewUnixSock(s)
+		default:
+			return nil, fmt.Errorf("unable to convert %q to a SockAddr: unsupported scheme %q", s, scheme)
+		}
+	}
+
+	if sa, err := newIPSockAddr(s); err == nil {
+		return sa, nil
+	}
+
+	// Without a scheme, only treat the string as a UNIX socket path when it
+	// begins with a '/' or "./".
+	if len(s) > 1 && (strings.HasPrefix(s, "/") || strings.HasPrefix(s, "./")) {
+		unixSock, err := NewUnixSock(s)
+		if err == nil {
+			return unixSock, nil
+		}
+	}
+
+	return nil, fmt.Errorf("unable to convert %q to an IPv4 or IPv6 address, or a UNIX Socket", s)
+}
+
+// newIPSockAddr attempts to parse s as an IPv4Addr first, then as an
+// IPv6Addr.  The first successful parse determines the type.
+func newIPSockAddr(s string) (SockAddr, error) {
 	ipv4Addr, err := NewIPv4Addr(s)
 	if err == nil {
 		return ipv4Addr, nil
@@ -80,16 +110,7 @@ func NewSockAddr(s string) (SockAddr, error) {
 		return ipv6Addr, nil
 	}
 
-	// Check to make sure the string begins with either a '.' or '/', or
-	// contains a '/'.
-	if len(s) > 1 && (strings.ContainsAny(s[0:1], "./") || bytes.ContainsAny([]byte(s), "/")) {
-		unixSock, err := NewUnixSock(s)
-		if err == nil {
-			return unixSock, nil
-		}
-	}
-
-	return nil, fmt.Errorf("unable to convert %q to an IPv4 or IPv6 address, or a UNIX Socket", s)
+	return nil, fmt.Errorf("unable to convert %q to an IPv4 or IPv6 address", s)
 }
 
 // ToIPAddr returns an IPAddr type or nil if the type conversion fails.

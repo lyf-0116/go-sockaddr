@@ -270,6 +270,66 @@ func TestSockAddr_New(t *testing.T) {
 
 }
 
+func TestSockAddr_SchemeDispatch(t *testing.T) {
+	// An explicit scheme decides the type up front.
+	sa, err := sockaddr.NewSockAddr("tcp://10.0.0.1:8080")
+	if err != nil {
+		t.Fatalf("failed to parse tcp:// address: %v", err)
+	}
+	ipv4 := sockaddr.ToIPv4Addr(sa)
+	if ipv4 == nil {
+		t.Fatalf("expected tcp://10.0.0.1:8080 to parse as IPv4, received %v", sa.Type())
+	}
+	if ipv4.Port != 8080 {
+		t.Fatalf("expected port 8080, received %d", ipv4.Port)
+	}
+
+	sa, err = sockaddr.NewSockAddr("tcp://[::1]:8080")
+	if err != nil {
+		t.Fatalf("failed to parse tcp:// address: %v", err)
+	}
+	if ipv6 := sockaddr.ToIPv6Addr(sa); ipv6 == nil || ipv6.Port != 8080 {
+		t.Fatalf("expected tcp://[::1]:8080 to parse as IPv6 with port 8080, received %v", sa)
+	}
+
+	sa, err = sockaddr.NewSockAddr("unix:///tmp/foo")
+	if err != nil {
+		t.Fatalf("failed to parse unix:// address: %v", err)
+	}
+	if us := sockaddr.ToUnixSock(sa); us == nil || us.Path() != "/tmp/foo" {
+		t.Fatalf("expected unix:///tmp/foo to parse as UNIX socket /tmp/foo, received %v", sa)
+	}
+
+	// unix:// and bare-path spellings of the same socket share one identity.
+	bare, err := sockaddr.NewSockAddr("/tmp/foo")
+	if err != nil {
+		t.Fatalf("failed to parse /tmp/foo: %v", err)
+	}
+	if !sa.Equal(bare) {
+		t.Fatalf("expected unix:///tmp/foo to equal /tmp/foo")
+	}
+
+	// Unknown schemes and scheme-less strings that are neither IPs nor
+	// leading-slash paths must fail rather than become UNIX sockets.
+	for _, bad := range []string{
+		"tcp://256.0.0.0:8080",
+		"gopher://example.com",
+		"foo/bar",
+		"256.0.0.0/-1",
+	} {
+		if sa, err := sockaddr.NewSockAddr(bad); err == nil {
+			t.Fatalf("expected %q to fail, received %v", bad, sa)
+		}
+	}
+
+	// Scheme-less UNIX socket paths still require a leading '/' or "./".
+	for _, good := range []string{"/tmp/foo", "./foo"} {
+		if _, err := sockaddr.NewSockAddr(good); err != nil {
+			t.Fatalf("expected %q to parse as a UNIX socket: %v", good, err)
+		}
+	}
+}
+
 func TestSockAddrAttrs(t *testing.T) {
 	const expectedNumAttrs = 2
 	saa := sockaddr.SockAddrAttrs()

@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/netip"
+	"strings"
 )
 
 type (
@@ -60,13 +62,16 @@ type IPv6Addr struct {
 	Address IPv6Address
 	Mask    IPv6Mask
 	Port    IPPort
+	Zone    string
 }
 
 // NewIPv6Addr creates an IPv6Addr from a string.  String can be in the form of
 // an an IPv6:port (e.g. `[2001:4860:0:2001::68]:80`, in which case the mask is
 // assumed to be a /128), an IPv6 address (e.g. `2001:4860:0:2001::68`, also
 // with a `/128` mask), an IPv6 CIDR (e.g. `2001:4860:0:2001::68/64`, which has
-// its IP port initialized to zero).  ipv6Str can not be a hostname.
+// its IP port initialized to zero).  The address may include a zone
+// (e.g. `fe80::1%eth0`).  ipv6Str can not be a hostname; the address is
+// parsed literally and no name resolution is performed.
 //
 // NOTE: Many net.*() routines will initialize and return an IPv4 address.
 // Always test to make sure the address returned cannot be converted to a 4 byte
@@ -88,16 +93,15 @@ LOOP:
 		return IPv6Addr{}, fmt.Errorf("unable to resolve %+q as an IPv6 address, appears to be an IPv4 address", ipv6Str)
 	}
 
-	// Attempt to parse ipv6Str as a /128 host with a port number.
-	tcpAddr, err := net.ResolveTCPAddr("tcp6", ipv6Str)
+	// Attempt to parse ipv6Str as a /128 host with a port number.  The
+	// address is parsed literally so that hostnames are never resolved.
+	addrPort, err := netip.ParseAddrPort(ipv6Str)
 	if err == nil {
-		ipv6 := tcpAddr.IP.To16()
-		if ipv6 == nil {
-			return IPv6Addr{}, fmt.Errorf("unable to resolve %+q as a 16byte IPv6 address", ipv6Str)
-		}
+		addr := addrPort.Addr()
+		ipv6 := addr.As16()
 
 		ipv6BigIntAddr := new(big.Int)
-		ipv6BigIntAddr.SetBytes(ipv6)
+		ipv6BigIntAddr.SetBytes(ipv6[:])
 
 		ipv6BigIntMask := new(big.Int)
 		ipv6BigIntMask.Set(ipv6HostMask)
@@ -105,25 +109,24 @@ LOOP:
 		ipv6Addr := IPv6Addr{
 			Address: IPv6Address(ipv6BigIntAddr),
 			Mask:    IPv6Mask(ipv6BigIntMask),
-			Port:    IPPort(tcpAddr.Port),
+			Port:    IPPort(addrPort.Port()),
+			Zone:    addr.Zone(),
 		}
 
 		return ipv6Addr, nil
 	}
 
-	// Parse as a naked IPv6 address.  Trim square brackets if present.
+	// Parse as a naked IPv6 address, optionally with a zone.  Trim square
+	// brackets if present.
 	if len(ipv6Str) > 2 && ipv6Str[0] == '[' && ipv6Str[len(ipv6Str)-1] == ']' {
 		ipv6Str = ipv6Str[1 : len(ipv6Str)-1]
 	}
-	ip := net.ParseIP(ipv6Str)
-	if ip != nil {
-		ipv6 := ip.To16()
-		if ipv6 == nil {
-			return IPv6Addr{}, fmt.Errorf("unable to string convert %+q to a 16byte IPv6 address", ipv6Str)
-		}
+	addr, err := netip.ParseAddr(ipv6Str)
+	if err == nil {
+		ipv6 := addr.As16()
 
 		ipv6BigIntAddr := new(big.Int)
-		ipv6BigIntAddr.SetBytes(ipv6)
+		ipv6BigIntAddr.SetBytes(ipv6[:])
 
 		ipv6BigIntMask := new(big.Int)
 		ipv6BigIntMask.Set(ipv6HostMask)
@@ -131,6 +134,7 @@ LOOP:
 		return IPv6Addr{
 			Address: IPv6Address(ipv6BigIntAddr),
 			Mask:    IPv6Mask(ipv6BigIntMask),
+			Zone:    addr.Zone(),
 		}, nil
 	}
 
@@ -191,7 +195,11 @@ func (ipv6 IPv6Addr) CmpAddress(sa SockAddr) int {
 	ipv6bBigInt := new(big.Int)
 	ipv6bBigInt.Set(ipv6b.Address)
 
-	return ipv6aBigInt.Cmp(ipv6bBigInt)
+	if cmp := ipv6aBigInt.Cmp(ipv6bBigInt); cmp != 0 {
+		return cmp
+	}
+
+	return strings.Compare(ipv6.Zone, ipv6b.Zone)
 }
 
 // CmpPort follows the Cmp() standard protocol and returns:
@@ -321,7 +329,7 @@ func (ipv6 IPv6Addr) DialPacketArgs() (network, dialArgs string) {
 	if ipv6Mask.Cmp(ipv6HostMask) != 0 || ipv6.Port == 0 {
 		return "udp6", ""
 	}
-	return "udp6", fmt.Sprintf("[%s]:%d", ipv6.NetIP().String(), ipv6.Port)
+	return "udp6", fmt.Sprintf("[%s]:%d", ipv6.hostString(), ipv6.Port)
 }
 
 // DialStreamArgs returns the arguments required to be passed to
@@ -333,7 +341,7 @@ func (ipv6 IPv6Addr) DialStreamArgs() (network, dialArgs string) {
 	if ipv6Mask.Cmp(ipv6HostMask) != 0 || ipv6.Port == 0 {
 		return "tcp6", ""
 	}
-	return "tcp6", fmt.Sprintf("[%s]:%d", ipv6.NetIP().String(), ipv6.Port)
+	return "tcp6", fmt.Sprintf("[%s]:%d", ipv6.hostString(), ipv6.Port)
 }
 
 // Equal returns true if a SockAddr is equal to the receiving IPv4Addr.
@@ -352,6 +360,10 @@ func (ipv6a IPv6Addr) Equal(sa SockAddr) bool {
 	}
 
 	if ipv6a.Port != ipv6b.Port {
+		return false
+	}
+
+	if ipv6a.Zone != ipv6b.Zone {
 		return false
 	}
 
@@ -381,6 +393,7 @@ func (ipv6 IPv6Addr) Host() IPAddr {
 		Address: ipv6.Address,
 		Mask:    ipv6HostMask,
 		Port:    ipv6.Port,
+		Zone:    ipv6.Zone,
 	}
 }
 
@@ -418,7 +431,7 @@ func (ipv6 IPv6Addr) ListenPacketArgs() (network, listenArgs string) {
 	if ipv6Mask.Cmp(ipv6HostMask) != 0 {
 		return "udp6", ""
 	}
-	return "udp6", fmt.Sprintf("[%s]:%d", ipv6.NetIP().String(), ipv6.Port)
+	return "udp6", fmt.Sprintf("[%s]:%d", ipv6.hostString(), ipv6.Port)
 }
 
 // ListenStreamArgs returns the arguments required to be passed to
@@ -429,7 +442,16 @@ func (ipv6 IPv6Addr) ListenStreamArgs() (network, listenArgs string) {
 	if ipv6Mask.Cmp(ipv6HostMask) != 0 {
 		return "tcp6", ""
 	}
-	return "tcp6", fmt.Sprintf("[%s]:%d", ipv6.NetIP().String(), ipv6.Port)
+	return "tcp6", fmt.Sprintf("[%s]:%d", ipv6.hostString(), ipv6.Port)
+}
+
+// hostString returns the IPv6 address with its zone, if any, suitable for use
+// as the host portion of a dial or listen string.
+func (ipv6 IPv6Addr) hostString() string {
+	if ipv6.Zone != "" {
+		return fmt.Sprintf("%s%%%s", ipv6.NetIP().String(), ipv6.Zone)
+	}
+	return ipv6.NetIP().String()
 }
 
 // Maskbits returns the number of network mask bits in a given IPv6Addr.  For
@@ -508,11 +530,11 @@ func (ipv6 IPv6Addr) Octets() []int {
 // String returns a string representation of the IPv6Addr
 func (ipv6 IPv6Addr) String() string {
 	if ipv6.Port != 0 {
-		return fmt.Sprintf("[%s]:%d", ipv6.NetIP().String(), ipv6.Port)
+		return fmt.Sprintf("[%s]:%d", ipv6.hostString(), ipv6.Port)
 	}
 
 	if ipv6.Maskbits() == 128 {
-		return ipv6.NetIP().String()
+		return ipv6.hostString()
 	}
 
 	return fmt.Sprintf("%s/%d", ipv6.NetIP().String(), ipv6.Maskbits())

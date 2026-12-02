@@ -23,9 +23,18 @@ func init() {
 }
 
 // NewUnixSock creates an UnixSock from a string path.  String can be in the
-// form of either URI-based string (e.g. `file:///etc/passwd`), an absolute
-// path (e.g. `/etc/passwd`), or a relative path (e.g. `./foo`).
+// form of either URI-based string (e.g. `unix:///etc/passwd` or
+// `file:///etc/passwd`), an absolute path (e.g. `/etc/passwd`), or a relative
+// path (e.g. `./foo`).  Any "unix://" or "file://" scheme prefix is stripped
+// so that equivalent spellings of the same path share a single identity.
 func NewUnixSock(s string) (ret UnixSock, err error) {
+	if scheme, rest, ok := strings.Cut(s, "://"); ok {
+		switch scheme {
+		case "unix", "file":
+			ret.path = rest
+			return ret, nil
+		}
+	}
 	ret.path = s
 	return ret, nil
 }

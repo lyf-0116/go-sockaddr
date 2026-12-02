@@ -54,6 +54,58 @@ func newIPv6Network(t *testing.T, ipv6Str string) sockaddr.IPv6Network {
 	return sockaddr.IPv6Network(newIPv6BigInt(t, ipv6Str))
 }
 
+func TestSockAddr_IPv6Addr_Zone(t *testing.T) {
+	// Naked address with a zone
+	ipv6, err := sockaddr.NewIPv6Addr("fe80::1%eth0")
+	if err != nil {
+		t.Fatalf("failed to parse zoned address: %v", err)
+	}
+	if ipv6.Zone != "eth0" {
+		t.Fatalf("expected zone %q, received %q", "eth0", ipv6.Zone)
+	}
+	if ipv6.String() != "fe80::1%eth0" {
+		t.Fatalf("expected string %q, received %q", "fe80::1%eth0", ipv6.String())
+	}
+
+	// Host and port with a zone
+	ipv6, err = sockaddr.NewIPv6Addr("[fe80::1%eth0]:80")
+	if err != nil {
+		t.Fatalf("failed to parse zoned address with port: %v", err)
+	}
+	if ipv6.Zone != "eth0" || ipv6.Port != 80 {
+		t.Fatalf("expected zone %q port 80, received zone %q port %d", "eth0", ipv6.Zone, ipv6.Port)
+	}
+	if ipv6.String() != "[fe80::1%eth0]:80" {
+		t.Fatalf("expected string %q, received %q", "[fe80::1%eth0]:80", ipv6.String())
+	}
+	if network, arg := ipv6.DialStreamArgs(); network != "tcp6" || arg != "[fe80::1%eth0]:80" {
+		t.Fatalf("expected dial args %q %q, received %q %q", "tcp6", "[fe80::1%eth0]:80", network, arg)
+	}
+
+	// The zone is part of the address identity.
+	noZone, err := sockaddr.NewIPv6Addr("fe80::1")
+	if err != nil {
+		t.Fatalf("failed to parse address: %v", err)
+	}
+	zoned, err := sockaddr.NewIPv6Addr("fe80::1%eth0")
+	if err != nil {
+		t.Fatalf("failed to parse zoned address: %v", err)
+	}
+	if noZone.Equal(zoned) || zoned.Equal(noZone) {
+		t.Fatalf("expected fe80::1 and fe80::1%%eth0 to differ")
+	}
+	if zoned.CmpAddress(noZone) == 0 {
+		t.Fatalf("expected fe80::1%%eth0 to sort after fe80::1")
+	}
+
+	// Hostnames must not be resolved.
+	for _, bad := range []string{"localhost:80", "[localhost]:80", "www.hashicorp.com:80"} {
+		if _, err := sockaddr.NewIPv6Addr(bad); err == nil {
+			t.Fatalf("expected %q to fail literal parsing", bad)
+		}
+	}
+}
+
 func TestSockAddr_IPv6Addr(t *testing.T) {
 	tests := []struct {
 		z00_input             string
