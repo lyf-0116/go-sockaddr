@@ -3,7 +3,10 @@
 
 package sockaddr
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 // ifAddrAttrMap is a map of the IfAddr type-specific attributes.
 var ifAddrAttrMap map[AttrName]func(IfAddr) string
@@ -173,12 +176,12 @@ func GetInterfaceIP(namedIfRE string) (string, error) {
 	}
 
 	if len(ifAddrs) == 0 {
-		return "", err
+		return "", fmt.Errorf("unable to find an IP address on an interface matching %q", namedIfRE)
 	}
 
 	ip := ToIPAddr(ifAddrs[0].SockAddr)
 	if ip == nil {
-		return "", err
+		return "", fmt.Errorf("unable to find an IP address on an interface matching %q", namedIfRE)
 	}
 
 	return IPAddrAttr(*ip, "address"), nil
@@ -209,13 +212,16 @@ func GetInterfaceIPs(namedIfRE string) (string, error) {
 	}
 
 	if len(ifAddrs) == 0 {
-		return "", err
+		return "", fmt.Errorf("unable to find IP addresses on an interface matching %q", namedIfRE)
 	}
 
 	ips := make([]string, 0, len(ifAddrs))
 	for _, ifAddr := range ifAddrs {
-		ip := *ToIPAddr(ifAddr.SockAddr)
-		s := ip.NetIP().String()
+		ip := ToIPAddr(ifAddr.SockAddr)
+		if ip == nil {
+			return "", fmt.Errorf("unable to find an IP address on an interface matching %q", namedIfRE)
+		}
+		s := (*ip).NetIP().String()
 		ips = append(ips, s)
 	}
 

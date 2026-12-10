@@ -133,10 +133,42 @@ func AscPort(p1Ptr, p2Ptr *SockAddr) int {
 func AscPrivate(p1Ptr, p2Ptr *SockAddr) int {
 	p1 := *p1Ptr
 	p2 := *p2Ptr
+	if p1 == nil {
+		return sortDeferDecision
+	}
 
-	switch v := p1.(type) {
-	case IPv4Addr, IPv6Addr:
-		return v.CmpRFC(6890, p2)
+	switch p1.Type() {
+	case TypeIPv4, TypeIPv6:
+	default:
+		return sortDeferDecision
+	}
+
+	if p2 == nil {
+		if IsRFC(6890, p1) {
+			return sortReceiverBeforeArg
+		}
+		return sortDeferDecision
+	}
+
+	p2Type := p2.Type()
+	switch p2Type {
+	case TypeIPv4, TypeIPv6:
+	default:
+		// Preserve the historical ordering for non-IP arguments: a
+		// private receiver sorts first, otherwise defer.
+		if IsRFC(6890, p1) {
+			return sortReceiverBeforeArg
+		}
+		return sortDeferDecision
+	}
+
+	p1Private := IsRFC(6890, p1)
+	p2Private := IsRFC(6890, p2)
+	switch {
+	case p1Private && !p2Private:
+		return sortReceiverBeforeArg
+	case !p1Private && p2Private:
+		return sortArgBeforeReceiver
 	default:
 		return sortDeferDecision
 	}

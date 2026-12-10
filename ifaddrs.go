@@ -4,6 +4,7 @@
 package sockaddr
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -90,9 +91,60 @@ func (ms *multiIfAddrSorter) Less(i, j int) bool {
 	case 1:
 		return false
 	default:
-		// Still a tie! Now what?
-		return false
+		// Still a tie.  Fall back to a stable total ordering so that
+		// otherwise-equal entries do not depend on the order in which the
+		// snapshot happened to be collected.
+		return compareIfAddrDeterministic(p, q) < 0
 	}
+}
+
+// compareIfAddrDeterministic provides a stable, total ordering for IfAddrs that
+// have the same user-requested sort keys.  It must not depend on the input
+// order, otherwise repeated evaluations of the same snapshot can select
+// different addresses after a limit.
+func compareIfAddrDeterministic(p, q *IfAddr) int {
+	if cmp := strings.Compare(p.Name, q.Name); cmp != 0 {
+		return cmp
+	}
+	if p.Index != q.Index {
+		if p.Index < q.Index {
+			return sortReceiverBeforeArg
+		}
+		return sortArgBeforeReceiver
+	}
+	if p.MTU != q.MTU {
+		if p.MTU < q.MTU {
+			return sortReceiverBeforeArg
+		}
+		return sortArgBeforeReceiver
+	}
+	if p.Flags != q.Flags {
+		if p.Flags < q.Flags {
+			return sortReceiverBeforeArg
+		}
+		return sortArgBeforeReceiver
+	}
+	if cmp := bytes.Compare(p.HardwareAddr, q.HardwareAddr); cmp != 0 {
+		return cmp
+	}
+
+	switch {
+	case p.SockAddr == nil && q.SockAddr == nil:
+		return sortDeferDecision
+	case p.SockAddr == nil:
+		return sortReceiverBeforeArg
+	case q.SockAddr == nil:
+		return sortArgBeforeReceiver
+	}
+
+	if pType, qType := p.SockAddr.Type(), q.SockAddr.Type(); pType != qType {
+		if pType < qType {
+			return sortReceiverBeforeArg
+		}
+		return sortArgBeforeReceiver
+	}
+
+	return strings.Compare(p.SockAddr.String(), q.SockAddr.String())
 }
 
 // Swap is part of sort.Interface.
@@ -505,20 +557,44 @@ func IfByRFC(selectorParam string, ifAddrs IfAddrs) (matched, remainder IfAddrs,
 
 // IfByRFCs returns a list of matched and non-matched IfAddrs that contain the
 // relevant RFC-specified traits.  Multiple RFCs can be specified and separated
-// by the `|` symbol.  No protection is taken to ensure an IfAddr does not end
-// up in both the included and excluded list.
+// by the `|` symbol.  The selector is treated as a set: an IfAddr is matched
+// when it belongs to any of the requested RFCs, and each IfAddr appears at
+// most once in either result.
 func IfByRFCs(selectorParam string, ifAddrs IfAddrs) (matched, remainder IfAddrs, err error) {
-	var includedIfs, excludedIfs IfAddrs
+	rfcNetMap := KnownRFCs()
+	var rfcNets SockAddrs
 	for rfcStr := range strings.SplitSeq(selectorParam, "|") {
-		includedRFCIfs, excludedRFCIfs, err := IfByRFC(rfcStr, ifAddrs)
+		rfcStr = strings.TrimSpace(rfcStr)
+		inputRFC, err := strconv.ParseUint(rfcStr, 10, 64)
 		if err != nil {
 			return IfAddrs{}, IfAddrs{}, fmt.Errorf("unable to lookup RFC number %q: %v", rfcStr, err)
 		}
-		includedIfs = append(includedIfs, includedRFCIfs...)
-		excludedIfs = append(excludedIfs, excludedRFCIfs...)
+
+		nets, ok := rfcNetMap[uint(inputRFC)]
+		if !ok {
+			return IfAddrs{}, IfAddrs{}, fmt.Errorf("unable to lookup RFC number %q: unsupported RFC %d", rfcStr, inputRFC)
+		}
+		rfcNets = append(rfcNets, nets...)
 	}
 
-	return includedIfs, excludedIfs, nil
+	matchedIfAddrs := make(IfAddrs, 0, len(ifAddrs))
+	remainingIfAddrs := make(IfAddrs, 0, len(ifAddrs))
+	for _, ifAddr := range ifAddrs {
+		var contained bool
+		for _, rfcNet := range rfcNets {
+			if rfcNet.Contains(ifAddr.SockAddr) {
+				contained = true
+				break
+			}
+		}
+		if contained {
+			matchedIfAddrs = append(matchedIfAddrs, ifAddr)
+		} else {
+			remainingIfAddrs = append(remainingIfAddrs, ifAddr)
+		}
+	}
+
+	return matchedIfAddrs, remainingIfAddrs, nil
 }
 
 // IfByMaskSize returns a list of matched and non-matched IfAddrs that have the
@@ -568,34 +644,28 @@ func IfByType(inputTypes string, ifAddrs IfAddrs) (matched, remainder IfAddrs, e
 	remainingIfAddrs := make(IfAddrs, 0, len(ifAddrs))
 
 	ifTypes := strings.Split(strings.ToLower(inputTypes), "|")
+	var typeMask SockAddrType
 	for _, ifType := range ifTypes {
+		ifType = strings.TrimSpace(ifType)
 		switch ifType {
-		case "ip", "ipv4", "ipv6", "unix":
-			// Valid types
+		case "ip":
+			typeMask |= TypeIP
+		case "ipv4":
+			typeMask |= TypeIPv4
+		case "ipv6":
+			typeMask |= TypeIPv6
+		case "unix":
+			typeMask |= TypeUnix
 		default:
 			return nil, nil, fmt.Errorf("unsupported type %q %q", ifType, inputTypes)
 		}
 	}
 
 	for _, ifAddr := range ifAddrs {
-		for _, ifType := range ifTypes {
-			var matched bool
-			switch {
-			case ifType == "ip" && ifAddr.Type()&TypeIP != 0:
-				matched = true
-			case ifType == "ipv4" && ifAddr.Type()&TypeIPv4 != 0:
-				matched = true
-			case ifType == "ipv6" && ifAddr.Type()&TypeIPv6 != 0:
-				matched = true
-			case ifType == "unix" && ifAddr.Type()&TypeUnix != 0:
-				matched = true
-			}
-
-			if matched {
-				matchingIfAddrs = append(matchingIfAddrs, ifAddr)
-			} else {
-				remainingIfAddrs = append(remainingIfAddrs, ifAddr)
-			}
+		if ifAddr.Type()&typeMask != 0 {
+			matchingIfAddrs = append(matchingIfAddrs, ifAddr)
+		} else {
+			remainingIfAddrs = append(remainingIfAddrs, ifAddr)
 		}
 	}
 
@@ -709,21 +779,35 @@ func IfByFlag(inputFlags string, ifAddrs IfAddrs) (matched, remainder IfAddrs, e
 }
 
 // IfByNetwork returns an IfAddrs that are equal to or included within the
-// network passed in by selector.
+// network passed in by selector.  Multiple networks can be specified and
+// separated by the `|` symbol.  The selector is treated as a set: an IfAddr is
+// matched when it is contained by any of the requested networks, and each
+// IfAddr appears at most once in either result.
 func IfByNetwork(selectorParam string, inputIfAddrs IfAddrs) (IfAddrs, IfAddrs, error) {
-	var includedIfs, excludedIfs IfAddrs
+	var netAddrs []IPAddr
 	for netStr := range strings.SplitSeq(selectorParam, "|") {
+		netStr = strings.TrimSpace(netStr)
 		netAddr, err := NewIPAddr(netStr)
 		if err != nil {
 			return nil, nil, fmt.Errorf("unable to create an IP address from %+q: %v", netStr, err)
 		}
+		netAddrs = append(netAddrs, netAddr)
+	}
 
-		for _, ifAddr := range inputIfAddrs {
+	includedIfs := make(IfAddrs, 0, len(inputIfAddrs))
+	excludedIfs := make(IfAddrs, 0, len(inputIfAddrs))
+	for _, ifAddr := range inputIfAddrs {
+		var contained bool
+		for _, netAddr := range netAddrs {
 			if netAddr.Contains(ifAddr.SockAddr) {
-				includedIfs = append(includedIfs, ifAddr)
-			} else {
-				excludedIfs = append(excludedIfs, ifAddr)
+				contained = true
+				break
 			}
+		}
+		if contained {
+			includedIfs = append(includedIfs, ifAddr)
+		} else {
+			excludedIfs = append(excludedIfs, ifAddr)
 		}
 	}
 
@@ -1099,12 +1183,13 @@ func SortIfBy(selectorParam string, inputIfAddrs IfAddrs) (IfAddrs, error) {
 }
 
 // UniqueIfAddrsBy creates a unique set of IfAddrs based on the matching
-// selector.  UniqueIfAddrsBy assumes the input has already been sorted.
+// selector.  Duplicates are detected regardless of whether or not they are
+// adjacent, and the first occurrence is retained.
 func UniqueIfAddrsBy(selectorName string, inputIfAddrs IfAddrs) (IfAddrs, error) {
 	attrName := strings.ToLower(selectorName)
 
 	ifs := make(IfAddrs, 0, len(inputIfAddrs))
-	var lastMatch string
+	seen := make(map[string]struct{}, len(inputIfAddrs))
 	for _, ifAddr := range inputIfAddrs {
 		var out string
 		switch attrName {
@@ -1116,13 +1201,11 @@ func UniqueIfAddrsBy(selectorName string, inputIfAddrs IfAddrs) (IfAddrs, error)
 			return nil, fmt.Errorf("unsupported unique constraint %+q", selectorName)
 		}
 
-		switch {
-		case lastMatch == "", lastMatch != out:
-			lastMatch = out
-			ifs = append(ifs, ifAddr)
-		case lastMatch == out:
+		if _, ok := seen[out]; ok {
 			continue
 		}
+		seen[out] = struct{}{}
+		ifs = append(ifs, ifAddr)
 	}
 
 	return ifs, nil

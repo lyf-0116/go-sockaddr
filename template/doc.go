@@ -174,8 +174,9 @@ Example:
     {{ GetPrivateInterfaces | exclude "type" "IPv6" }}
 
 
-`unique`: Removes duplicate entries from the IfAddrs list, assuming the list has
-already been sorted.  `unique` only takes one argument:
+`unique`: Removes duplicate entries from the IfAddrs list.  Duplicates do not
+need to be adjacent; the first occurrence is retained.  `unique` only takes
+one argument:
   - "address": Removes duplicates with the same address
   - "name": Removes duplicates with the same interface names
 
